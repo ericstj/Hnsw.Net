@@ -10,6 +10,102 @@ public sealed class HnswIndexTests
     [InlineData(DistanceMetric.Cosine)]
     [InlineData(DistanceMetric.EuclideanL2)]
     [InlineData(DistanceMetric.DotProduct)]
+    public void TopOnePreservesDistanceAndIdTiesAcrossScratchReuse(DistanceMetric metric)
+    {
+        using HnswIndex index = new(2, metric, m: 2, efConstruction: 20, seed: 13) { Ef = 20 };
+        index.Add(20, new float[] { 1, 0 });
+        index.Add(10, new float[] { -1, 0 });
+        index.Add(30, new float[] { 0, -1 });
+        float[] query = [0, 1];
+        var all = index.Search(query, 3);
+        var top = index.Search(query, 1);
+        Assert.Equal(10, top[0].Id);
+        Assert.Equal(all.Take(1), top);
+        index.Search(new float[] { 0, -1 }, 3, id => id != 20);
+        Assert.Equal(all.Take(1), top);
+    }
+
+    [Theory]
+    [InlineData(DistanceMetric.Cosine)]
+    [InlineData(DistanceMetric.EuclideanL2)]
+    [InlineData(DistanceMetric.DotProduct)]
+    public void SearchSnapshotsQueryBeforeFilterCallbacks(DistanceMetric metric)
+    {
+        using HnswIndex index = new(8, metric, m: 8, efConstruction: 24, seed: 13);
+        float[][] vectors = RandomVectors(40, 8, seed: 319);
+        for (int id = 0; id < vectors.Length; id++)
+        {
+            index.Add(id, vectors[id]);
+        }
+
+        float[] query = RandomVectors(1, 8, seed: 320)[0];
+        var expected = index.Search(query, 1);
+        var actual = index.Search(query, 1, _ =>
+        {
+            Array.Fill(query, 1000f);
+            return true;
+        });
+        Assert.Equal(expected, actual);
+        index.Search(query, 10);
+        Assert.Equal(expected, actual);
+    }
+
+    [Fact]
+    public void SmallIndexDoesNotReserveAnEntireVectorChunk()
+    {
+        float[][] vectors = RandomVectors(257, 64, seed: 319);
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        using HnswIndex index = new(64, DistanceMetric.DotProduct, m: 8, efConstruction: 24, seed: 13);
+        for (int id = 0; id < vectors.Length; id++)
+        {
+            index.Add(id, vectors[id]);
+        }
+
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.True(allocated < 8 * 1024 * 1024, $"Small-index allocation: {allocated:N0} bytes.");
+    }
+
+    [Theory]
+    [InlineData(3)]
+    [InlineData(64)]
+    public void VectorGrowthAfterLoadPreservesExistingAndAddedVectors(int dimension)
+    {
+        float[][] vectors = RandomVectors(257, dimension, seed: 319);
+        using HnswIndex original = new(dimension, DistanceMetric.EuclideanL2, m: 8, efConstruction: 24, seed: 13);
+        for (int id = 0; id < 33; id++)
+        {
+            original.Add(id, vectors[id]);
+        }
+
+        using MemoryStream saved = new();
+        original.Save(saved);
+        saved.Position = 0;
+        using HnswIndex loaded = HnswIndex.Load(saved);
+        for (int id = 33; id < vectors.Length; id++)
+        {
+            loaded.Add(id, vectors[id]);
+        }
+
+        for (int id = 0; id < vectors.Length; id++)
+        {
+            Assert.True(loaded.TryGetVector(id, out float[] stored));
+            Assert.Equal(vectors[id], stored);
+        }
+
+        using MemoryStream grown = new();
+        loaded.Save(grown);
+        grown.Position = 0;
+        using HnswIndex reloaded = HnswIndex.Load(grown);
+        foreach (float[] query in RandomVectors(5, dimension, seed: 320))
+        {
+            Assert.Equal(loaded.Search(query, 10), reloaded.Search(query, 10));
+        }
+    }
+
+    [Theory]
+    [InlineData(DistanceMetric.Cosine)]
+    [InlineData(DistanceMetric.EuclideanL2)]
+    [InlineData(DistanceMetric.DotProduct)]
     public void RecallMatchesBruteForce(DistanceMetric metric)
     {
         const int count = 2_000;
