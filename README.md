@@ -34,6 +34,7 @@ against the reference [hnswlib](https://github.com/nmslib/hnswlib). See
   `HnswCollection<TKey, TRecord>`) for the standard .NET vector-store abstractions,
   with optional `Microsoft.Extensions.AI` embedding generation.
 - Behavioral parity validation against a committed Python hnswlib oracle.
+- Per-query search-stop conditions for custom admission, stopping, result pruning and frontier cancellation.
 
 ## Usage
 
@@ -81,6 +82,23 @@ var churningIndex = new HnswIndex(dim, DistanceMetric.Cosine, allowReplaceDelete
 
 `BruteForceIndex` is an exact companion that scans every vector per query. Use it
 for small collections or to validate the approximate index.
+
+## Custom traversal policies
+
+`SearchStopConditionClosest(query, stopCondition, filter: null)` accepts a
+`BaseSearchStopCondition` implementation with hnswlib's add/remove-result,
+candidate-admission, stopping, extra-result-pruning and final-filter lifecycle.
+The policy owns its budgets; this entry point neither reads nor changes `Ef`.
+Its optional `ShouldExpandCandidate(id, distance)` hook skips canceled frontier
+entries **before** the stopping check. Removal callbacks receive the removed
+point's actual distance. Dot-product distances are `-dot`, not hnswlib's `1-dot`.
+
+Reset state in `OnSearchStarted`. Use different policy instances for concurrent
+queries; overlapping use of one instance throws. Traversal callbacks run under the index's
+read lock and must not reenter it. Vector spans are callback-scoped and read-only.
+Final filtering may remove/reorder results. The C++ epsilon and multivector policy
+implementations are not bundled. Existing `Search(query, k[, filter])` overloads
+retain their fixed-beam behavior and tie ordering.
 
 ## Scope
 

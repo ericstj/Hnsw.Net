@@ -429,28 +429,25 @@ public sealed class HnswIndex : IDisposable
             return Array.Empty<(long Id, float Distance)>();
         }
 
-        float[] preparedQuery = PrepareVector(query);
-        _lock.EnterReadLock();
+        Scratch s = RentScratch();
         try
         {
-            if (_entryPoint < 0)
+            if (s.PreparedQuery.Length < Dimension)
             {
-                return Array.Empty<(long Id, float Distance)>();
+                s.PreparedQuery = new float[Dimension];
             }
 
-            Func<int, bool>? allowed = null;
-            if (filter is not null)
-            {
-                allowed = i => !_nodes[i].Deleted && filter(_nodes[i].Id);
-            }
-            else if (_deletedCount > 0)
-            {
-                allowed = i => !_nodes[i].Deleted;
-            }
-
-            Scratch s = RentScratch();
+            Span<float> preparedQuery = s.PreparedQuery.AsSpan(0, Dimension);
+            PrepareVectorInto(query, preparedQuery);
+            _lock.EnterReadLock();
             try
             {
+                if (_entryPoint < 0)
+                {
+                    return Array.Empty<(long Id, float Distance)>();
+                }
+
+                Func<int, bool>? allowed = filter is not null || _deletedCount > 0 ? CreateSearchFilter(filter) : null;
                 int entryPoint = _entryPoint;
                 float entryDistance = Distance(preparedQuery, SlotVector(entryPoint));
                 for (int layer = _maxLevel; layer > 0; layer--)
@@ -462,23 +459,189 @@ public sealed class HnswIndex : IDisposable
                 SearchLayer(preparedQuery, entryPoint, ef, 0, s, allowed);
                 int resultCount = Math.Min(k, s.LayerResult.Count);
                 var results = new (long Id, float Distance)[resultCount];
-                for (int i = 0; i < resultCount; i++)
+                if (resultCount == 1)
                 {
-                    Candidate candidate = s.LayerResult[i];
-                    results[i] = (_nodes[candidate.Index].Id, candidate.Distance);
+                    Candidate best = s.LayerResult[0];
+                    for (int i = 1; i < s.LayerResult.Count; i++)
+                    {
+                        if (CompareCandidates(s.LayerResult[i], best) < 0)
+                        {
+                            best = s.LayerResult[i];
+                        }
+                    }
+
+                    results[0] = (_nodes[best.Index].Id, best.Distance);
+                }
+                else
+                {
+                    s.LayerResult.Sort(_candidateComparison);
+                    for (int i = 0; i < resultCount; i++)
+                    {
+                        Candidate candidate = s.LayerResult[i];
+                        results[i] = (_nodes[candidate.Index].Id, candidate.Distance);
+                    }
                 }
 
                 return results;
             }
             finally
             {
-                ReturnScratch(s);
+                _lock.ExitReadLock();
             }
         }
         finally
         {
-            _lock.ExitReadLock();
+            ReturnScratch(s);
         }
+    }
+
+    private Func<int, bool> CreateSearchFilter(Func<long, bool>? filter) =>
+        i => !_nodes[i].Deleted && (filter is null || filter(_nodes[i].Id));
+
+    /// <summary>
+    /// Searches using a per-query traversal and result-pruning policy instead of the fixed Ef/k rules.
+    /// Upper-layer descent, deletion handling and optional result filtering are unchanged. The policy
+    /// owns result budgets and final filtering; <see cref="Ef" /> is not consulted or modified.
+    /// </summary>
+    public IReadOnlyList<(long Id, float Distance)> SearchStopConditionClosest(ReadOnlySpan<float> query,
+        BaseSearchStopCondition stopCondition, Func<long, bool>? filter = null)
+    {
+        ArgumentNullException.ThrowIfNull(stopCondition);
+        ValidateVector(query);
+        Scratch s = RentScratch();
+        try
+        {
+            if (s.PreparedQuery.Length < Dimension)
+            {
+                s.PreparedQuery = new float[Dimension];
+            }
+
+            Span<float> preparedQuery = s.PreparedQuery.AsSpan(0, Dimension);
+            PrepareVectorInto(query, preparedQuery);
+            stopCondition.BeginSearch();
+            try
+            {
+                _lock.EnterReadLock();
+                try
+                {
+                    if (_entryPoint < 0)
+                    {
+                        return Array.Empty<(long Id, float Distance)>();
+                    }
+
+                    int entryPoint = _entryPoint;
+                    float entryDistance = Distance(preparedQuery, SlotVector(entryPoint));
+                    for (int layer = _maxLevel; layer > 0; layer--)
+                    {
+                        (entryPoint, entryDistance) = SearchGreedy(preparedQuery, entryPoint, entryDistance, layer);
+                    }
+
+                    return SearchLayerWithStopCondition(preparedQuery, entryPoint, s, stopCondition, filter);
+                }
+                finally
+                {
+                    _lock.ExitReadLock();
+                }
+            }
+            finally
+            {
+                stopCondition.EndSearch();
+            }
+        }
+        finally
+        {
+            ReturnScratch(s);
+        }
+    }
+
+    private List<(long Id, float Distance)> SearchLayerWithStopCondition(ReadOnlySpan<float> query,
+        int entryPoint, Scratch s, BaseSearchStopCondition condition, Func<long, bool>? filter)
+    {
+        int version = s.NextVersion(_nodes.Count);
+        s.Visited[entryPoint] = version;
+        var candidates = s.PolicyCandidates;
+        var nearest = s.PolicyNearest;
+        candidates.Clear();
+        nearest.Clear();
+        long sequence = 0;
+        var entry = new PolicyCandidate(entryPoint, Distance(query, SlotVector(entryPoint)), sequence++);
+        candidates.Enqueue(entry, (entry.Distance, entry.Order));
+        float lowerBound = float.MaxValue;
+        if (!_nodes[entryPoint].Deleted && (filter is null || filter(_nodes[entryPoint].Id)))
+        {
+            nearest.Enqueue(entry, (-entry.Distance, -entry.Order));
+            condition.AddPointToResult(_nodes[entryPoint].Id, SlotVector(entryPoint), entry.Distance);
+            lowerBound = entry.Distance;
+        }
+
+        while (candidates.TryDequeue(out PolicyCandidate current, out _))
+        {
+            if (!condition.ShouldExpandCandidate(_nodes[current.Index].Id, current.Distance))
+            {
+                continue;
+            }
+
+            if (condition.ShouldStopSearch(current.Distance, lowerBound))
+            {
+                break;
+            }
+
+            foreach (int neighbor in SlotLinks(current.Index, 0))
+            {
+                if (s.Visited[neighbor] == version)
+                {
+                    continue;
+                }
+
+                s.Visited[neighbor] = version;
+                float distance = Distance(query, SlotVector(neighbor));
+                if (!condition.ShouldConsiderCandidate(distance, lowerBound))
+                {
+                    continue;
+                }
+
+                var candidate = new PolicyCandidate(neighbor, distance, sequence++);
+                candidates.Enqueue(candidate, (distance, candidate.Order));
+                if (!_nodes[neighbor].Deleted && (filter is null || filter(_nodes[neighbor].Id)))
+                {
+                    nearest.Enqueue(candidate, (-distance, -candidate.Order));
+                    condition.AddPointToResult(_nodes[neighbor].Id, SlotVector(neighbor), distance);
+                }
+
+                while (condition.ShouldRemoveExtra())
+                {
+                    if (!nearest.TryDequeue(out PolicyCandidate removed, out _))
+                    {
+                        throw new InvalidOperationException("The stop condition requested pruning an empty result set.");
+                    }
+
+                    condition.RemovePointFromResult(_nodes[removed.Index].Id, SlotVector(removed.Index), removed.Distance);
+                }
+
+                lowerBound = nearest.TryPeek(out PolicyCandidate worst, out _) ? worst.Distance : float.MaxValue;
+            }
+        }
+
+        List<PolicyCandidate> sorted = s.PolicyResults;
+        sorted.Clear();
+        foreach (var item in nearest.UnorderedItems)
+        {
+            sorted.Add(item.Element);
+        }
+
+        sorted.Sort(static (left, right) =>
+        {
+            int distance = left.Distance.CompareTo(right.Distance);
+            return distance != 0 ? distance : left.Order.CompareTo(right.Order);
+        });
+        List<(long Id, float Distance)> results = new(sorted.Count);
+        foreach (PolicyCandidate candidate in sorted)
+        {
+            results.Add((_nodes[candidate.Index].Id, candidate.Distance));
+        }
+
+        condition.FilterResults(results);
+        return results;
     }
 
     /// <summary>Saves the index to a stream using a versioned binary format.</summary>
@@ -796,21 +959,6 @@ public sealed class HnswIndex : IDisposable
         }
     }
 
-    private float[] PrepareVector(ReadOnlySpan<float> vector)
-    {
-        var copy = vector.ToArray();
-        if (Metric == DistanceMetric.Cosine)
-        {
-            float norm = MathF.Sqrt(TensorPrimitives.Dot(copy, copy));
-            if (norm > 0)
-            {
-                TensorPrimitives.Divide(copy, norm, copy);
-            }
-        }
-
-        return copy;
-    }
-
     private void PrepareVectorInto(ReadOnlySpan<float> source, Span<float> destination)
     {
         source.CopyTo(destination);
@@ -975,8 +1123,6 @@ public sealed class HnswIndex : IDisposable
         {
             s.LayerResult.Add(element);
         }
-
-        s.LayerResult.Sort(_candidateComparison);
     }
 
     private void SelectNeighbors(List<Candidate> candidates, int maxConnections, List<int> result, Scratch s)
@@ -1114,7 +1260,7 @@ public sealed class HnswIndex : IDisposable
         private readonly int _dimension;
         private readonly int _vectorsPerChunk;
         private readonly List<float[]> _chunks = new();
-        private int _capacity;
+        private long _capacity;
 
         public HeapVectorBlock(int dimension)
         {
@@ -1133,8 +1279,21 @@ public sealed class HnswIndex : IDisposable
         {
             while (_capacity < slotCount)
             {
-                _chunks.Add(new float[_vectorsPerChunk * _dimension]);
-                _capacity += _vectorsPerChunk;
+                int chunkIndex = (int)(_capacity / _vectorsPerChunk);
+                float[] chunk = chunkIndex < _chunks.Count ? _chunks[chunkIndex] : Array.Empty<float>();
+                int required = (int)Math.Min(slotCount - (long)chunkIndex * _vectorsPerChunk, _vectorsPerChunk);
+                int capacity = Math.Min(_vectorsPerChunk, Math.Max(required, Math.Max(16, chunk.Length / _dimension * 2)));
+                Array.Resize(ref chunk, capacity * _dimension);
+                if (chunkIndex == _chunks.Count)
+                {
+                    _chunks.Add(chunk);
+                }
+                else
+                {
+                    _chunks[chunkIndex] = chunk;
+                }
+
+                _capacity = (long)chunkIndex * _vectorsPerChunk + capacity;
             }
         }
 
@@ -1223,11 +1382,19 @@ public sealed class HnswIndex : IDisposable
     {
         public int[] Visited = Array.Empty<int>();
 
+        public float[] PreparedQuery = Array.Empty<float>();
+
         public int Version;
 
         public readonly PriorityQueue<Candidate, float> Candidates = new();
 
         public readonly PriorityQueue<Candidate, float> Nearest = new();
+
+        public readonly PriorityQueue<PolicyCandidate, (float Distance, long Order)> PolicyCandidates = new();
+
+        public readonly PriorityQueue<PolicyCandidate, (float Distance, long Order)> PolicyNearest = new();
+
+        public readonly List<PolicyCandidate> PolicyResults = new();
 
         public readonly List<Candidate> LayerResult = new();
 
@@ -1257,4 +1424,6 @@ public sealed class HnswIndex : IDisposable
     }
 
     private readonly record struct Candidate(int Index, float Distance);
+
+    private readonly record struct PolicyCandidate(int Index, float Distance, long Order);
 }

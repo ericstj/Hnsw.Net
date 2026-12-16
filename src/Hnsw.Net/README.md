@@ -18,6 +18,7 @@ Navigable Small World graphs) for approximate nearest-neighbor search over
 - Exact `BruteForceIndex` companion for small collections and exact baselines.
 - Versioned binary save/load (including deleted state), plus a portable export/rebuild bridge.
 - Behavior validated against a Python `hnswlib` parity oracle.
+- Per-query search-stop conditions for adaptive traversal and result budgets.
 
 ## Installation
 
@@ -118,6 +119,19 @@ using (var stream = File.Create("docs.index"))
 The connector itself maps records by reflection, so consuming applications should
 preserve their record type's members under trimming (for example with an
 `ILLink.Descriptors.xml` entry).
+
+## Custom traversal policies
+
+`SearchStopConditionClosest(query, stopCondition, filter: null)` accepts a
+`BaseSearchStopCondition` implementation following hnswlib's add/remove-result,
+candidate-admission, stopping, result-pruning and final-filter lifecycle. It does
+not read or mutate `Ef`. The optional `ShouldExpandCandidate(id, distance)` hook
+can cancel pending entries before the stopping check; removal callbacks receive
+the removed point's actual distance. Dot-product distances are `-dot`, not `1-dot`.
+Reset query state in `OnSearchStarted`; concurrent searches need separate policy
+instances (overlapping reuse throws). Traversal callbacks cannot reenter the index, and
+vector spans are read-only and callback-scoped. The built-in C++ epsilon and
+multivector policies are not bundled. Existing `Search` overloads are unchanged.
 
 ## Scope
 

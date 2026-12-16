@@ -19,7 +19,7 @@
 
   <PropertyGroup Label="Packaging">
     <PackageId>Hnsw.Net</PackageId>
-    <Version>0.1.5</Version>
+    <Version>0.1.5-dev</Version>
     <EnablePackageValidation>true</EnablePackageValidation>
     <PackageValidationBaselineVersion>0.1.4</PackageValidationBaselineVersion>
     <Authors>ericstj</Authors>
